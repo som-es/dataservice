@@ -118,6 +118,9 @@ async fn political_analysis(
             HashSet::new()
         };
         let mut skipped_answers = 0;
+        let queued_at = sqlx::query_scalar!(r#"SELECT now() AS "now!""#)
+            .fetch_one(pg_pool)
+            .await?;
 
         for delegate in to_analyse {
             let priority = crate::ai_task::Priority::Medium;
@@ -160,6 +163,7 @@ async fn political_analysis(
                                 &used_llm,
                                 language,
                                 parliament,
+                                queued_at,
                             )
                             .await?;
                             Ok(())

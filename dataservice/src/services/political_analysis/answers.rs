@@ -48,7 +48,33 @@ pub async fn process_delegate_stance(
     used_llm: &str,
     language: Language,
     parliament: Parliament,
+    queued_at: DateTime<Utc>,
 ) -> Result<()> {
+    let answered_since_queued = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM political_answers
+            WHERE delegate_id = $1
+                AND question_id = $2
+                AND is_strong_reference IS NOT TRUE
+                AND created_at > $3
+        ) AS "exists!"
+        "#,
+        delegate_id,
+        question_id,
+        queued_at
+    )
+    .fetch_one(&task_args.pg_pool)
+    .await?;
+
+    if answered_since_queued {
+        log::debug!(
+            "Skip stance of delegate {delegate_id} for question {question_id}, already answered since {queued_at}"
+        );
+        return Ok(());
+    }
+
     let stance = rag_pipeline::<Stance>(
         ai_client,
         qdrant_client,
