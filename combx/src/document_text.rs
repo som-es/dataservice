@@ -8,7 +8,7 @@ use ocrs::OcrEngine;
 use somes_common_lib::Document;
 use somes_scraper::{TextExtractor, http_client};
 
-use crate::{extract_images_from_pdf, pdf};
+use crate::pdf;
 
 #[cfg(not(feature = "tesseract"))]
 use crate::image_to_text;
@@ -184,42 +184,18 @@ pub async fn extract_text_from_document(
         "HTML" => Ok(extract_text_from_html_document(document_url.as_str())
             .await
             .ok_or_else(|| Box::new(crate::Error::Custom("Could not extract HTML text".into())))?),
-        "DigitalPDF" => match extract_text_from_pdf_document(document_url.as_str()).await {
-            Ok(text) => Ok(text),
-            Err(e) => {
-                log::error!("Cannot process document {document:?} because of {e:?}");
-                Err(e)
-            }
-        },
-        "OriginalPDF" => {
-            #[cfg(feature = "tesseract")]
-            match extract_text_from_original_pdf_document_tesseract(
-                document_url.as_str(),
-                ocr_engine.ok_or_else(|| {
-                    Box::new(crate::Error::Custom("no ocr engine available".into()))
-                })?,
-            )
-            .await
-            {
-                Ok(text) => Ok(text),
-                Err(e) => {
-                    log::error!("Cannot process original document {document:?} because of {e:?}");
-                    return Err(e);
+        "DigitalPDF" | "OriginalPDF" => {
+            match extract_text_from_pdf_document_with_ocr(document_url.as_str(), ocr_engine).await {
+                Ok(Some(text)) => Ok(text),
+                Ok(None) => {
+                    log::warn!("No meaningful text found in document {document:?}");
+                    Err(Box::new(crate::Error::Custom(
+                        "no meaningful text in pdf".into(),
+                    )))
                 }
-            }
-            #[cfg(not(feature = "tesseract"))]
-            match extract_text_from_original_pdf_document(
-                document_url.as_str(),
-                ocr_engine.ok_or_else(|| {
-                    Box::new(crate::Error::Custom("no ocr engine available".into()))
-                })?,
-            )
-            .await
-            {
-                Ok(text) => Ok(text),
                 Err(e) => {
-                    log::error!("Cannot process original document {document:?} because of {e:?}");
-                    return Err(e);
+                    log::error!("Cannot process document {document:?} because of {e:?}");
+                    Err(e)
                 }
             }
         }
@@ -238,28 +214,109 @@ const MAX_RETRIES: u32 = 5;
 const BASE_DELAY_MS: u64 = 500;
 const MAX_DELAY_MS: u64 = 30_000;
 
+const MIN_MEANINGFUL_CHARS: usize = 100;
+const MAX_OCR_PAGES: i32 = 16;
+const OCR_DPI: f64 = 300.0;
+
+pub fn meaningful_char_count(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.contains(". GP") && !is_page_counter(line))
+        .map(|line| line.chars().filter(|c| c.is_alphabetic()).count())
+        .sum()
+}
+
+fn is_page_counter(line: &str) -> bool {
+    line.split_whitespace()
+        .all(|word| word == "von" || word.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn pdf_text_layer(doc: &poppler::Document) -> String {
+    let mut full_text = String::new();
+    for i in 0..doc.n_pages() {
+        if let Some(page_text) = doc.page(i).and_then(|page| page.text()) {
+            full_text.push_str(page_text.as_str());
+            full_text.push('\n');
+        }
+    }
+    full_text
+}
+
+fn ocr_pdf_pages(
+    doc: &poppler::Document,
+    #[cfg(feature = "tesseract")] ocr_engine: &tesseract_rs::TesseractAPI,
+    #[cfg(not(feature = "tesseract"))] ocr_engine: &OcrEngine,
+) -> crate::Result<String> {
+    let mut text = String::new();
+    for i in 0..doc.n_pages().min(MAX_OCR_PAGES) {
+        let Some(page) = doc.page(i) else {
+            continue;
+        };
+        let img = pdf::render_page_gray(&page, OCR_DPI)?;
+        #[cfg(feature = "tesseract")]
+        text.push_str(&pdf::image_to_text_tesseract(
+            ocr_engine,
+            &img,
+            OCR_DPI as i32,
+        )?);
+        #[cfg(not(feature = "tesseract"))]
+        text.push_str(&image_to_text(
+            image::DynamicImage::ImageLuma8(img),
+            ocr_engine,
+        )?);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 pub async fn extract_text_from_pdf_document(url: &str) -> crate::Result<String> {
     let client = http_client()?;
     let contents = fetch_pdf_bytes_with_retry(&client, url).await?;
 
     let text = tokio::task::spawn_blocking::<_, crate::Result<String>>(move || {
         let doc = poppler::Document::from_data(&contents, None)?;
-        let num_pages = doc.n_pages();
-        let mut full_text = String::new();
-        for i in 0..num_pages {
-            if let Some(page) = doc.page(i) {
-                if let Some(page_text) = page.text() {
-                    full_text.push_str(page_text.as_str());
-                    full_text.push('\n');
-                }
-            }
-        }
-        Ok(full_text)
+        Ok(pdf_text_layer(&doc))
     })
     .await??;
 
     log::info!("pdf read ok, got {} chars", text.len());
     Ok(text)
+}
+
+pub async fn extract_text_from_pdf_document_with_ocr(
+    url: &str,
+    #[cfg(feature = "tesseract")] ocr_engine: Option<tesseract_rs::TesseractAPI>,
+    #[cfg(not(feature = "tesseract"))] ocr_engine: Option<Arc<OcrEngine>>,
+) -> crate::Result<Option<String>> {
+    let client = http_client()?;
+    let contents = fetch_pdf_bytes_with_retry(&client, url).await?;
+    let url = url.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let doc = poppler::Document::from_data(&contents, None)?;
+        let text_layer = pdf_text_layer(&doc);
+        if meaningful_char_count(&text_layer) >= MIN_MEANINGFUL_CHARS {
+            log::info!("pdf read ok: {url}, got {} chars", text_layer.len());
+            return Ok(Some(text_layer));
+        }
+
+        let Some(ocr_engine) = ocr_engine else {
+            return Ok(None);
+        };
+        let start = std::time::Instant::now();
+        let ocr_text = ocr_pdf_pages(&doc, &ocr_engine)?;
+        log::info!(
+            "ocr ok: {url}, got {} chars in {:?}",
+            ocr_text.len(),
+            start.elapsed()
+        );
+        if meaningful_char_count(&ocr_text) >= MIN_MEANINGFUL_CHARS {
+            Ok(Some(ocr_text))
+        } else {
+            Ok(None)
+        }
+    })
+    .await?
 }
 
 async fn fetch_pdf_bytes_with_retry(client: &reqwest::Client, url: &str) -> crate::Result<Vec<u8>> {
@@ -332,47 +389,6 @@ async fn fetch_pdf_bytes_with_retry(client: &reqwest::Client, url: &str) -> crat
 
         tokio::time::sleep(delay).await;
     }
-}
-
-#[cfg(feature = "tesseract")]
-pub async fn extract_text_from_original_pdf_document_tesseract(
-    url: &str,
-    ocr_engine: tesseract_rs::TesseractAPI,
-) -> crate::Result<String> {
-    let contents = reqwest::get(url).await?.bytes().await?;
-    let start = tokio::time::Instant::now();
-    let res = tokio::task::spawn_blocking(move || {
-        let images = extract_images_from_pdf(&contents)?;
-        images
-            .into_iter()
-            .rev()
-            .map(|(_, img)| pdf::image_to_text_tesseract(&ocr_engine, img))
-            .collect::<crate::Result<String>>()
-    })
-    .await?;
-    log::info!("tesseract ok: {url}, image to text: {:?}", start.elapsed());
-    res
-}
-
-#[cfg(not(feature = "tesseract"))]
-pub async fn extract_text_from_original_pdf_document(
-    url: &str,
-    ocr_engine: Arc<OcrEngine>,
-) -> crate::Result<String> {
-    let contents = reqwest::get(url).await?.bytes().await?;
-
-    let start = tokio::time::Instant::now();
-    let res = tokio::task::spawn_blocking(move || {
-        let images = extract_images_from_pdf(&contents)?;
-        images
-            .into_iter()
-            .rev()
-            .map(|(_, img)| image_to_text(img, &ocr_engine))
-            .collect::<crate::Result<String>>()
-    })
-    .await?;
-    log::info!("image to text: {:?}", start.elapsed());
-    res
 }
 
 pub fn clean_eu_documents(docs: Vec<Document>) -> Vec<Document> {
@@ -557,32 +573,51 @@ der Abgeordnete";
     #[tokio::test]
     async fn test_extract_text_from_original_pdf() {
         let url = "https://www.parlament.gv.at/dokument/XXVIII/A/568/imfname_1722828.pdf";
-        let documents = vec![Document {
-            title: Some("Test Original PDF Document".to_string()),
-            document_type: Some("OriginalPDF".to_string()),
-            document_url: Some(url.to_string()),
-        }];
-
-        #[cfg(not(feature = "tesseract"))]
-        let ocr_engine = Arc::new(
-            crate::pdf::init_ocr_engine("/home/elftausend/.dataservice/")
-                .expect("Failed to initialize OCR engine"),
-        );
-
-        let api = crate::pdf::init_ocr_engine_tesseract("/usr/share/tessdata").unwrap();
-        let text = extract_text_from_original_pdf_document_tesseract(
-            documents[0].document_url.as_deref().unwrap(),
-            api,
-        )
-        .await
-        .unwrap();
-
+        let api = crate::pdf::init_ocr_engine_tesseract(&tessdata_dir()).unwrap();
+        let text = extract_text_from_pdf_document_with_ocr(url, Some(api))
+            .await
+            .unwrap()
+            .unwrap();
         println!("text: {text}");
+    }
 
-        // extract_text_from_original_pdf_document(documents[0].document_url.as_deref().unwrap(), ocr_engine).await.unwrap();
-        // let text_documents =
-        //     extract_text_from_documents_html_first(&documents, Some(ocr_engine)).await;
-        // assert_eq!(text_documents.len(), 1);
+    #[cfg(feature = "tesseract")]
+    fn tessdata_dir() -> String {
+        std::env::var("TESSDATA_DIR").unwrap_or_else(|_| "/usr/share/tessdata".to_string())
+    }
+
+    #[test]
+    fn test_meaningful_char_count_ignores_scan_stamps() {
+        let header_only = "AA-53 XXIV. GP - Abänderungsantrag gescannt 1 von 2\n2 von 2 AA-53 XXIV. GP - Abänderungsantrag gescannt\n";
+        assert_eq!(meaningful_char_count(header_only), 0);
+        let with_content = "AA-36 XXVI. GP - Abänderungsantrag (gescanntes Original) 1 von 3\n1 von 3\nAbänderungsantrag\nder Abgeordneten Herbert, Amon\n";
+        assert_eq!(meaningful_char_count(with_content), 43);
+    }
+
+    #[cfg(feature = "tesseract")]
+    #[tokio::test]
+    async fn test_extract_text_from_scanned_pdfs() {
+        let urls = [
+            "https://www.parlament.gv.at/dokument/XXIV/AA/53/imfname_160378.pdf",
+            "https://www.parlament.gv.at/dokument/XXIV/AA/272/imfname_259809.pdf",
+            "https://www.parlament.gv.at/dokument/XXV/AA/249/imfname_672196.pdf",
+            "https://www.parlament.gv.at/dokument/XXVI/UEA/200/imfname_749589.pdf",
+            "https://www.parlament.gv.at/dokument/XXI/A/348/fname_600214.pdf",
+        ];
+        for url in urls {
+            let api = crate::pdf::init_ocr_engine_tesseract(&tessdata_dir()).unwrap();
+            let text = extract_text_from_pdf_document_with_ocr(url, Some(api))
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            println!(
+                "{url}: {} chars, {} meaningful\n{}\n",
+                text.len(),
+                meaningful_char_count(&text),
+                &text.chars().take(400).collect::<String>()
+            );
+            assert!(meaningful_char_count(&text) >= MIN_MEANINGFUL_CHARS);
+        }
     }
 
     #[tokio::test]

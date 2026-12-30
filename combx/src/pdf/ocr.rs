@@ -9,16 +9,17 @@ use rten::{Model, ModelLoadError};
 #[cfg(feature = "tesseract")]
 pub fn image_to_text_tesseract(
     api: &tesseract_rs::TesseractAPI,
-    img: image::DynamicImage,
+    img: &image::GrayImage,
+    ppi: i32,
 ) -> crate::Result<String> {
-    let img = img.grayscale();
     api.set_image(
-        img.as_bytes(),
+        img.as_raw(),
         img.width() as i32,
         img.height() as i32,
         1,
         img.width() as i32,
     )?;
+    api.set_source_resolution(ppi)?;
     Ok(api.get_utf8_text()?)
 }
 
