@@ -438,9 +438,14 @@ pub async fn insert_seat(
     };
     sqlx::query!(
         "
-        insert into seat_history(delegate_id, seat_row, seat_col, council, gp) values ($1, $2, $3, $4, $5)
-        on conflict (delegate_id, seat_row, seat_col, council, gp)
-        do nothing
+        insert into seat_history(delegate_id, seat_row, seat_col, council, gp)
+        select $1::int, $2::int, $3::int, $4::text, $5::text
+        where not coalesce(($2, $3, $4) = (
+            select seat_row, seat_col, council from seat_history
+            where delegate_id = $1 and gp = $5
+            order by insertion_date desc, id desc
+            limit 1
+        ), false)
         ",
         delegate_id,
         seat_row,
